@@ -60,6 +60,9 @@ class DockService : NotificationListenerService() {
     @Volatile private var mtu = 23
     private val cmds = ConcurrentLinkedQueue<String>()
     private val writeSem = Semaphore(0)
+    @Volatile private var lastWs = -1      // status of the last write (0 = ok), shown on screen for debugging
+    private var sentBytes = 0
+    private var cmdCount = 0
 
     // song state
     private var key = ""
@@ -100,9 +103,12 @@ class DockService : NotificationListenerService() {
                     else -> {
                         connectStep(ad)
                         if (state == 3) {
-                            while (true) { handleCmd(cmds.poll() ?: break) }
+                            while (true) { val c = cmds.poll() ?: break; cmdCount++; handleCmd(c) }
                             val now = SystemClock.elapsedRealtime()
-                            if (now - lastNp >= 800) { lastNp = now; push() }
+                            if (now - lastNp >= 800) {
+                                lastNp = now; push()
+                                status = "Connected to the dock. Sent $sentBytes bytes (last write status $lastWs, chunk ${maxOf(20, mtu - 3)}). Dock commands: $cmdCount"
+                            }
                         }
                     }
                 }
@@ -217,20 +223,20 @@ class DockService : NotificationListenerService() {
             cmds.add(String(c.value ?: return))
         }
 
-        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) { writeSem.release() }
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, st: Int) { lastWs = st; writeSem.release() }
     }
 
     /** one packet, cut into chunks that fit the Bluetooth MTU, one at a time */
-    private fun send(pkt: ByteArray) {
+    private fun send(pkt: ByteArray, withReply: Boolean = false) {
         val g = gatt ?: return
         val r = rx ?: return
         val step = maxOf(20, mtu - 3)
         var i = 0
         while (i < pkt.size && state == 3) {
-            r.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            r.writeType = if (withReply) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             r.value = pkt.copyOfRange(i, minOf(pkt.size, i + step))
             writeSem.drainPermits()
-            if (g.writeCharacteristic(r)) { writeSem.tryAcquire(300, TimeUnit.MILLISECONDS); i += step } else Thread.sleep(20)
+            if (g.writeCharacteristic(r)) { writeSem.tryAcquire(500, TimeUnit.MILLISECONDS); sentBytes += minOf(step, pkt.size - i); i += step } else Thread.sleep(20)
             Thread.sleep(5)
         }
     }
@@ -260,7 +266,7 @@ class DockService : NotificationListenerService() {
 
     private fun push() {
         val c = controller()
-        if (c == null) { send(packet('N', np("Nothing playing", "", 0.0, 0.0, false, "", "", vol()))); return }
+        if (c == null) { send(packet('N', np("Nothing playing", "", 0.0, 0.0, false, "", "", vol())), true); return }
         val md = c.metadata
         val rawTitle = md?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
         val rawArtist = md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) ?: ""
@@ -277,7 +283,7 @@ class DockService : NotificationListenerService() {
             Thread { val r = fetchLyrics(rawTitle, rawArtist, dur); if (key == k) rows = r }.start()
         }
         val (cur, nxt) = lyricAt(rows, pos)
-        send(packet('N', np(asciiText(rawTitle), asciiText(rawArtist), dur, pos, playing, cur, nxt, vol())))
+        send(packet('N', np(asciiText(rawTitle), asciiText(rawArtist), dur, pos, playing, cur, nxt, vol())), true)
 
         val bmp = md?.getBitmap(MediaMetadata.METADATA_KEY_ART) ?: md?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: md?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
